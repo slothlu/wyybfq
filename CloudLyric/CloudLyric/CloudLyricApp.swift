@@ -59,10 +59,7 @@ final class PlayerCoordinator: ObservableObject {
     }
 
     func configure(foreground: Bool, live: Bool, secondary: SecondaryLyrics) {
-        if foreground != isForeground {
-            isForeground = foreground
-            login.setForeground(foreground)
-        }
+        isForeground = foreground
         if live != liveEnabled { liveMessage = nil }
         liveEnabled = live
         self.secondary = secondary
@@ -131,6 +128,7 @@ private struct CloudRootView: View {
     }
 
     private func applyPreferences() {
+        login.setForeground(scenePhase != .background)
         model.configure(foreground: scenePhase == .active, live: live, secondary: secondary)
     }
 }
@@ -139,17 +137,24 @@ private struct CloudRootView: View {
 private struct LoginScreen: View {
     @ObservedObject var login: QRLoginController
     @Binding var path: QRLoginPath
+    @State private var showingKeyLogin = false
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            panel.padding(.vertical, 18)
-            ScrollView { panel.padding(.vertical, 18) }
+        GeometryReader { geometry in
+            ScrollView {
+                panel.padding(.vertical, 18)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: geometry.size.height)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             RadialGradient(colors: [CloudTheme.accent.opacity(0.22), CloudTheme.canvas],
                            center: .top, startRadius: 8, endRadius: 410)
                 .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showingKeyLogin, onDismiss: login.cancelKeyLogin) {
+            KeyLoginSheet(login: login)
         }
     }
 
@@ -191,21 +196,27 @@ private struct LoginScreen: View {
                 ForEach(QRLoginPath.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
-            .disabled(login.restoring)
             .onChange(of: path) { newPath in
-                if login.qrImage != nil || login.isBusy { login.newCode(using: newPath) }
+                if login.qrImage != nil || login.isRequestingCode { login.newCode(using: newPath) }
             }
 
             Button {
                 login.newCode(using: path)
             } label: {
-                Text(login.qrImage == nil ? "获取登录二维码" : "换一个二维码")
+                Text(login.isRequestingCode ? "正在获取二维码…" : (login.qrImage == nil ? "获取登录二维码" : "换一个二维码"))
                     .fontWeight(.semibold)
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                     .foregroundStyle(CloudTheme.canvas)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(login.restoring || (login.isBusy && login.qrImage == nil))
+            .disabled(login.isRequestingCode || login.isSigningInWithKey)
+
+            Button("使用 MUSIC_U 登录") {
+                login.beginKeyLogin()
+                showingKeyLogin = true
+            }
+            .buttonStyle(.bordered)
 
             if !login.isBusy, login.qrImage == nil {
                 Button("重新检查本机登录状态") { login.restore() }
@@ -214,6 +225,59 @@ private struct LoginScreen: View {
         }
         .padding(.horizontal, 26)
         .frame(maxWidth: 390)
+    }
+}
+
+@MainActor
+private struct KeyLoginSheet: View {
+    @ObservedObject var login: QRLoginController
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField("MUSIC_U", text: $input)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .privacySensitive()
+                        .disabled(login.isSigningInWithKey)
+                        .onSubmit { submit() }
+                } footer: {
+                    Text("可粘贴 MUSIC_U 的值或完整的 MUSIC_U=… 项。请勿分享此凭据。")
+                }
+
+                Section {
+                    Button {
+                        submit()
+                    } label: {
+                        if login.isSigningInWithKey {
+                            ProgressView("正在验证…")
+                        } else {
+                            Text("验证并登录")
+                        }
+                    }
+                    .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || login.isSigningInWithKey)
+
+                    if let message = login.keyLoginError {
+                        Text(message).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("MUSIC_U 登录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func submit() {
+        guard !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        login.signInWithKey(input)
     }
 }
 

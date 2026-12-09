@@ -69,7 +69,8 @@ struct NeteaseStream {
 
 enum NeteaseError: LocalizedError {
     case signInRequired, riskControl, unavailable, malformedResponse, missingCookie, invalidKeychain(OSStatus)
-    case server(Int)
+    case invalidKeyFormat, invalidProvidedKey
+    case http(Int), server(Int)
 
     var errorDescription: String? {
         switch self {
@@ -78,7 +79,10 @@ enum NeteaseError: LocalizedError {
         case .unavailable: return "当前账号没有可用的播放地址。"
         case .malformedResponse: return "服务器返回的数据格式有误。"
         case .missingCookie: return "扫码已确认，服务端未返回有效的 MUSIC_U。请重新扫码。"
+        case .invalidKeyFormat: return "请输入有效的 MUSIC_U 值或 MUSIC_U=…，请勿包含换行。"
+        case .invalidProvidedKey: return "网易云未认可这条 MUSIC_U，请检查凭据是否已过期。"
         case .invalidKeychain: return "无法访问本机钥匙串。请解锁设备后重试。"
+        case .http(let code): return "网易云接口返回 HTTP \(code)。"
         case .server(let code): return "网易云音乐请求失败（\(code)）。"
         }
     }
@@ -96,6 +100,30 @@ actor NeteaseAPIClient {
         let expires: Date?
         let csrf: String?
         var isValid: Bool { !token.isEmpty && (expires.map { $0 > Date() } ?? true) }
+
+        static func fromKey(_ input: String) throws -> Credential {
+            let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.contains(where: \.isNewline) else { throw NeteaseError.invalidKeyFormat }
+            let pairs = text.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+            func value(_ name: String) -> String? {
+                let prefix = name + "="
+                return pairs.first(where: { $0.hasPrefix(prefix) }).map { String($0.dropFirst(prefix.count)) }
+            }
+            let token = value("MUSIC_U") ?? text
+            guard isCookieValue(token) else { throw NeteaseError.invalidKeyFormat }
+            let csrf = value("__csrf").flatMap { isCookieValue($0) ? $0 : nil }
+            return Credential(token: token, expires: nil, csrf: csrf)
+        }
+
+        private static func isCookieValue(_ text: String) -> Bool {
+            // 仅允许 Cookie 值中的 ASCII 字节，避免把分隔符或控制字符带入请求头。
+            !text.isEmpty && text.utf8.count <= 4096 && text.utf8.allSatisfy { byte in
+                switch byte {
+                case 0x21, 0x23...0x2B, 0x2D...0x3A, 0x3C...0x5B, 0x5D...0x7E: return true
+                default: return false
+                }
+            }
+        }
 
         static func read(from response: HTTPURLResponse, url: URL, previous: Credential?) -> Credential? {
             guard let raw = response.value(forHTTPHeaderField: "Set-Cookie") else { return nil }
@@ -117,14 +145,36 @@ actor NeteaseAPIClient {
         struct Payload: Decodable { let unikey: String? }
         let code: Int
         let unikey: String?
-        let data: Payload?
+
+        enum CodingKeys: String, CodingKey { case code, unikey, data }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            if let number = try? values.decode(Int.self, forKey: .code) {
+                code = number
+            } else if let text = try? values.decode(String.self, forKey: .code), let number = Int(text) {
+                code = number
+            } else {
+                throw NeteaseError.malformedResponse
+            }
+            let direct = try? values.decode(String.self, forKey: .unikey)
+            let nested = (try? values.decode(Payload.self, forKey: .data))?.unikey
+            unikey = [direct, nested].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+        }
     }
 
     private struct AccountReply: Decodable {
         struct Account: Decodable { let id: Int64 }
-        struct Profile: Decodable { let userId: Int64; let nickname: String }
+        struct Profile: Decodable { let userId: Int64; let nickname: String? }
         let account: Account?
         let profile: Profile?
+
+        var user: NeteaseAccount? {
+            if let profile, profile.userId > 0 { return .init(id: profile.userId, nickname: profile.nickname ?? "网易云音乐用户") }
+            if let account, account.id > 0 { return .init(id: account.id, nickname: "网易云音乐用户") }
+            return nil
+        }
     }
 
     private final class RedirectPolicy: NSObject, URLSessionTaskDelegate {
@@ -173,7 +223,7 @@ actor NeteaseAPIClient {
         return true
     }
 
-    func commitQR(_ proposed: Credential) throws {
+    func commitCredential(_ proposed: Credential) throws {
         try Task.checkCancellation()
         guard proposed.isValid else { throw NeteaseError.missingCookie }
         try CookieKeychain.save(proposed)
@@ -185,13 +235,45 @@ actor NeteaseAPIClient {
 
     func signOut() throws { try clearCredential(expired: false) }
 
+    func signInWithKey(_ input: String) async throws -> NeteaseAccount {
+        let supplied = try Credential.fromKey(input)
+        let version = generation
+        let response: (Data, HTTPURLResponse, URL)
+        do {
+            // 仅用这次输入验证账号，验证成功前不写入钥匙串或更换现有会话。
+            response = try await send("/api/nuser/account/get", fields: [:], transport: .eapi,
+                                      authenticated: false, credentialOverride: supplied)
+        } catch NeteaseError.http(401) {
+            throw NeteaseError.invalidProvidedKey
+        }
+        try Task.checkCancellation()
+        guard version == generation else { throw CancellationError() }
+        let (data, http, url) = response
+        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else {
+            throw NeteaseError.malformedResponse
+        }
+        if [301, 401, -101].contains(envelope.code) { throw NeteaseError.invalidProvidedKey }
+        try validate(code: envelope.code, authenticated: false)
+        guard let reply = try? JSONDecoder().decode(AccountReply.self, from: data) else {
+            throw NeteaseError.malformedResponse
+        }
+        let confirmed = Credential.read(from: http, url: url, previous: supplied) ?? supplied
+        guard let profile = reply.profile, profile.userId > 0, let user = reply.user, confirmed.isValid else {
+            throw NeteaseError.invalidProvidedKey
+        }
+        try commitCredential(confirmed)
+        return user
+    }
+
     func qrKey(path: QRLoginPath) async throws -> String {
         let (data, _, _) = try await send("/api/login/qrcode/unikey", fields: ["type": 3],
                                           transport: path == .plain ? .form : .eapi,
                                           authenticated: false, host: Self.apiHost)
-        let reply = try JSONDecoder().decode(QRReply.self, from: data)
+        guard let reply = try? JSONDecoder().decode(QRReply.self, from: data) else {
+            throw NeteaseError.malformedResponse
+        }
         try validate(code: reply.code, authenticated: false)
-        guard let key = reply.unikey ?? reply.data?.unikey, !key.isEmpty else { throw NeteaseError.malformedResponse }
+        guard let key = reply.unikey else { throw NeteaseError.malformedResponse }
         return key
     }
 
@@ -200,7 +282,9 @@ actor NeteaseAPIClient {
                                                  fields: ["type": 3, "key": key],
                                                  transport: path == .plain ? .form : .eapi,
                                                  authenticated: false, host: Self.apiHost)
-        let code = try JSONDecoder().decode(Envelope.self, from: data).code
+        guard let code = (try? JSONDecoder().decode(QRReply.self, from: data))?.code else {
+            throw NeteaseError.malformedResponse
+        }
         // 只有 803 表示用户已在官方 App 确认。此时才接受 Set-Cookie 中的 MUSIC_U。
         let authorized = code == 803 ? Credential.read(from: response, url: url, previous: nil) : nil
         return (code, authorized)
@@ -208,8 +292,7 @@ actor NeteaseAPIClient {
 
     func account() async throws -> NeteaseAccount {
         let reply: AccountReply = try await request("/api/nuser/account/get", transport: .eapi)
-        if let profile = reply.profile { return .init(id: profile.userId, nickname: profile.nickname) }
-        if let id = reply.account?.id, id > 0 { return .init(id: id, nickname: "网易云音乐用户") }
+        if let user = reply.user { return user }
         try clearCredential(expired: true)
         throw NeteaseError.signInRequired
     }
@@ -322,11 +405,12 @@ actor NeteaseAPIClient {
     }
 
     private func send(_ path: String, fields: [String: Any], transport: Transport,
-                      authenticated: Bool, host: String? = nil) async throws -> (Data, HTTPURLResponse, URL) {
+                      authenticated: Bool, host: String? = nil,
+                      credentialOverride: Credential? = nil) async throws -> (Data, HTTPURLResponse, URL) {
         try Task.checkCancellation()
         if authenticated, try !hasCredential() { throw NeteaseError.signInRequired }
         let version = generation
-        let cookie = authenticated ? credential : nil
+        let cookie = credentialOverride ?? (authenticated ? credential : nil)
         let timestamp = String(Int64(Date().timeIntervalSince1970 * 1_000))
         let prefix = transport == .eapi ? "/eapi" : (transport == .weapi ? "/weapi" : "/api")
         var target = URLComponents()
@@ -391,8 +475,10 @@ actor NeteaseAPIClient {
         guard let response = rawResponse as? HTTPURLResponse else { throw NeteaseError.malformedResponse }
         if (try? JSONDecoder().decode(Envelope.self, from: data))?.code == 8821 { throw NeteaseError.riskControl }
         guard (200..<300).contains(response.statusCode) else {
-            try validate(code: response.statusCode, authenticated: authenticated && cookie?.token == credential?.token)
-            throw NeteaseError.server(response.statusCode)
+            if authenticated, cookie?.token == credential?.token, [301, 401].contains(response.statusCode) {
+                try validate(code: response.statusCode, authenticated: true)
+            }
+            throw NeteaseError.http(response.statusCode)
         }
         return (data, response, response.url ?? url)
     }
