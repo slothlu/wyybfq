@@ -1,0 +1,252 @@
+name: iOS 云打包
+
+"on":
+  workflow_dispatch:
+    inputs:
+      signing:
+        description: "打包方式 · unsigned 未签名 / ad-hoc 真机测试签名"
+        type: choice
+        options:
+          - unsigned
+          - ad-hoc
+        default: unsigned
+        required: true
+      bundle_id:
+        description: "主 App Bundle ID，留空时使用仓库变量 IOS_BUNDLE_ID"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_MODE: ${{ inputs.signing }}
+      BASE_BUNDLE_ID: ${{ inputs.bundle_id || vars.IOS_BUNDLE_ID }}
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 检查工程和工具链
+        run: |
+          project="$GITHUB_WORKSPACE/CloudLyric.xcodeproj"
+          if [[ ! -d "$project" ]]; then
+            project="$GITHUB_WORKSPACE/CloudLyric/CloudLyric.xcodeproj"
+          fi
+          if [[ ! -f "$project/project.pbxproj" ]]; then
+            echo "::error::找不到 CloudLyric.xcodeproj。请检查源码目录。"
+            exit 1
+          fi
+
+          if [[ "$BUILD_MODE" == unsigned ]]; then
+            BASE_BUNDLE_ID="${BASE_BUNDLE_ID:-net.cloudlyric.Player}"
+          fi
+          if [[ ! "$BASE_BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+            echo "::error::请填写有效的主 App Bundle ID，或设置仓库变量 IOS_BUNDLE_ID。"
+            exit 1
+          fi
+
+          printf 'PROJECT=%s\nBASE_BUNDLE_ID=%s\n' "$project" "$BASE_BUNDLE_ID" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ipa-artifacts"
+          xcodebuild -version
+          xcodebuild -version -sdk iphoneos SDKVersion
+
+      - name: 导入证书并匹配两个描述文件
+        if: inputs.signing == 'ad-hoc'
+        env:
+          IOS_P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          IOS_APP_PROFILE_BASE64: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
+          IOS_WIDGET_PROFILE_BASE64: ${{ secrets.IOS_WIDGET_PROFILE_BASE64 }}
+        run: |
+          umask 077
+          signing="$RUNNER_TEMP/ios-signing"
+          keychain="$signing/build.keychain-db"
+          mkdir -p "$signing"
+
+          python3 - "$signing" <<'PY'
+          import base64
+          import binascii
+          import os
+          import sys
+          from pathlib import Path
+
+          signing = Path(sys.argv[1])
+          for name, filename in {
+              "IOS_P12_BASE64": "certificate.p12",
+              "IOS_APP_PROFILE_BASE64": "app.mobileprovision",
+              "IOS_WIDGET_PROFILE_BASE64": "widget.mobileprovision",
+          }.items():
+              value = "".join(os.environ.get(name, "").split())
+              if not value:
+                  sys.exit(f"::error::缺少仓库 Secret {name}。")
+              try:
+                  data = base64.b64decode(value, validate=True)
+              except binascii.Error:
+                  sys.exit(f"::error::{name} 的 Base64 格式无效。")
+              (signing / filename).write_bytes(data)
+          PY
+
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$signing/certificate.p12" -t cert -f pkcs12 \
+            -k "$keychain" -P "$IOS_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+
+          security cms -D -i "$signing/app.mobileprovision" -o "$signing/app.plist"
+          security cms -D -i "$signing/widget.mobileprovision" -o "$signing/widget.plist"
+
+          python3 - "$signing" "$keychain" <<'PY'
+          import hashlib
+          import os
+          import plistlib
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import uuid
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          signing, keychain = map(Path, sys.argv[1:])
+          base_id = os.environ["BASE_BUNDLE_ID"]
+          identifiers = {"app": base_id, "widget": f"{base_id}.LyricWidget"}
+          profiles, teams, authorized, devices = {}, set(), [], []
+          now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+          for target, bundle_id in identifiers.items():
+              profile = plistlib.loads((signing / f"{target}.plist").read_bytes())
+              entitlements = profile.get("Entitlements", {})
+              app_id = entitlements.get("application-identifier", "").partition(".")[2]
+              if app_id != bundle_id:
+                  sys.exit(f"::error::{target} 描述文件应匹配 {bundle_id}。")
+              if profile["ExpirationDate"] <= now:
+                  sys.exit(f"::error::{target} 描述文件已过期。")
+              registered = set(profile.get("ProvisionedDevices", []))
+              if not registered or entitlements.get("get-task-allow", False) is not False:
+                  sys.exit(f"::error::{target} 需要含已注册设备的 Ad Hoc 描述文件。")
+              teams.add(profile["TeamIdentifier"][0])
+              profiles[target] = str(uuid.UUID(profile["UUID"])).upper()
+              authorized.append({hashlib.sha1(cert).hexdigest().upper() for cert in profile["DeveloperCertificates"]})
+              devices.append(registered)
+
+          if len(teams) != 1:
+              sys.exit("::error::主 App 和 Widget 必须属于同一个 Apple Team。")
+          if not devices[0] & devices[1]:
+              sys.exit("::error::两个描述文件至少应包含同一台已注册设备。")
+          identities = subprocess.check_output(
+              ["security", "find-identity", "-v", "-p", "codesigning", str(keychain)], text=True
+          )
+          hashes = set(re.findall(r"^\s*\d+\)\s+([A-F0-9]{40})\s", identities, re.MULTILINE))
+          common = sorted(hashes & authorized[0] & authorized[1])
+          if not common:
+              sys.exit("::error::.p12 没有与两个描述文件都匹配的有效签名证书和私钥。")
+
+          team = teams.pop()
+          profile_dir = Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles"
+          profile_dir.mkdir(parents=True, exist_ok=True)
+          for target, profile_id in profiles.items():
+              shutil.copyfile(signing / f"{target}.mobileprovision", profile_dir / f"{profile_id}.mobileprovision")
+
+          with (signing / "ExportOptions.plist").open("wb") as file:
+              plistlib.dump({
+                  "method": "release-testing",
+                  "destination": "export",
+                  "signingStyle": "manual",
+                  "signingCertificate": common[0],
+                  "teamID": team,
+                  "provisioningProfiles": {identifiers[target]: value for target, value in profiles.items()},
+              }, file)
+
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
+              env.write(f"TEAM_ID={team}\nIOS_SIGNING_IDENTITY={common[0]}\n")
+              env.write(f"APP_PROFILE_UUID={profiles['app']}\nWIDGET_PROFILE_UUID={profiles['widget']}\n")
+          PY
+
+      - name: 构建并导出 IPA
+        run: |
+          output="$RUNNER_TEMP/ipa-artifacts/CloudLyric-$BUILD_MODE.ipa"
+          build=(
+            -project "$PROJECT"
+            -scheme CloudLyric
+            -configuration Release
+            -destination "generic/platform=iOS"
+            "BASE_BUNDLE_IDENTIFIER=$BASE_BUNDLE_ID"
+          )
+          if [[ "$BUILD_MODE" == unsigned ]]; then
+            products="$RUNNER_TEMP/unsigned-products"
+            payload="$RUNNER_TEMP/unsigned-stage/Payload"
+            xcodebuild "${build[@]}" -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+              "CONFIGURATION_BUILD_DIR=$products" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+            mkdir -p "$payload"
+            ditto "$products/CloudLyric.app" "$payload/CloudLyric.app"
+            ditto -c -k --norsrc --keepParent "$payload" "$output"
+          else
+            archive="$RUNNER_TEMP/CloudLyric.xcarchive"
+            export="$RUNNER_TEMP/ios-export"
+            xcodebuild "${build[@]}" -archivePath "$archive" \
+              CODE_SIGN_STYLE=Manual "DEVELOPMENT_TEAM=$TEAM_ID" \
+              "CODE_SIGN_IDENTITY=$IOS_SIGNING_IDENTITY" \
+              "APP_PROVISIONING_PROFILE_SPECIFIER=$APP_PROFILE_UUID" \
+              "WIDGET_PROVISIONING_PROFILE_SPECIFIER=$WIDGET_PROFILE_UUID" \
+              archive
+            xcodebuild -exportArchive -archivePath "$archive" -exportPath "$export" \
+              -exportOptionsPlist "$RUNNER_TEMP/ios-signing/ExportOptions.plist"
+            shopt -s nullglob
+            files=("$export/"*.ipa)
+            if [[ "${#files[@]}" != 1 ]]; then
+              echo "::error::Xcode 应导出一个 IPA。"
+              exit 1
+            fi
+            cp "${files[0]}" "$output"
+          fi
+
+      - name: 核对主 App 与 Widget 已进入 IPA
+        run: |
+          python3 - "$RUNNER_TEMP/ipa-artifacts/CloudLyric-$BUILD_MODE.ipa" <<'PY'
+          import os
+          import plistlib
+          import sys
+          from zipfile import ZipFile
+
+          base_id = os.environ["BASE_BUNDLE_ID"]
+          app = "Payload/CloudLyric.app"
+          widget = f"{app}/PlugIns/LyricWidget.appex"
+          with ZipFile(sys.argv[1]) as ipa:
+              if ipa.testzip() is not None:
+                  sys.exit("::error::IPA 校验失败。")
+              files = set(ipa.namelist())
+              for directory, bundle_id in [(app, base_id), (widget, f"{base_id}.LyricWidget")]:
+                  if f"{directory}/Info.plist" not in files:
+                      sys.exit(f"::error::IPA 缺少 {directory}。")
+                  info = plistlib.loads(ipa.read(f"{directory}/Info.plist"))
+                  executable = f"{directory}/{info['CFBundleExecutable']}"
+                  if executable not in files or info.get("CFBundleIdentifier") != bundle_id:
+                      sys.exit(f"::error::{bundle_id} 的标识或可执行文件校验失败。")
+                  if os.environ["BUILD_MODE"] == "ad-hoc":
+                      if f"{directory}/embedded.mobileprovision" not in files:
+                          sys.exit(f"::error::{bundle_id} 缺少签名描述文件。")
+          PY
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CloudLyric-IPA-${{ inputs.signing }}
+          path: ${{ runner.temp }}/ipa-artifacts/*.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
